@@ -2,9 +2,9 @@ name: roadmap-check
 description: >-
   Fails when a repo's root ROADMAP.md and its plan files disagree: dangling plan
   links, open lines pointing at finished plans, live plans indexed nowhere,
-  open lines without a last-confirmed date or older than max-age days, drafts
-  parked unlinked past max-age, and plan statuses outside the six lifecycle
-  values. The roadmap is the only index of open work; plans are the only place
+  open lines without a last-confirmed date, and plan statuses outside the six
+  lifecycle values. Open lines older than max-age days and drafts parked
+  unlinked past max-age are warnings by default (stale: fail makes them fail). The roadmap is the only index of open work; plans are the only place
   content lives.
 
 inputs:
@@ -12,6 +12,13 @@ inputs:
     description: Days an open roadmap line (or an unlinked draft plan) may go without being re-confirmed before the check fails.
     required: false
     default: "30"
+  stale:
+    description: >-
+      What a stale item (an open line or unlinked draft older than max-age) does.
+      "warn" (default) reports it as a warning annotation and passes, so an old
+      line never blocks unrelated work; "fail" fails the run as before.
+    required: false
+    default: "warn"
   plans-dir:
     description: >-
       Space- or comma-separated plan folders relative to the repo root. Empty
@@ -38,11 +45,12 @@ runs:
       shell: bash
       env:
         MAX_AGE: ${{ inputs.max-age }}
+        STALE: ${{ inputs.stale }}
         PLANS_DIR: ${{ inputs.plans-dir }}
         ROADMAP: ${{ inputs.roadmap }}
         WORKDIR: ${{ inputs.working-directory }}
       run: |
-        args=(--root "$WORKDIR" --roadmap "$ROADMAP" --max-age "$MAX_AGE")
+        args=(--root "$WORKDIR" --roadmap "$ROADMAP" --max-age "$MAX_AGE" --stale "$STALE")
         if [[ -n "$PLANS_DIR" ]]; then
           args+=(--plans-dir "$PLANS_DIR")
         fi
