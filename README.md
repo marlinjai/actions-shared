@@ -54,7 +54,7 @@ The root `ROADMAP.md` is the only index of open work in a repo; plan files are t
 2. An open line (`- [ ]`) never links a plan whose status is completed, archived or rejected.
 3. A plan with status decided or in-progress is linked from at least one open line, or from a plan that is. A repo with live plans and no `ROADMAP.md` fails here; a repo with neither is skipped with a notice.
 4. Every open line carries a last-confirmed date `(YYYY-MM-DD)` (the last such token in the item wins, so wrapped bullets are fine).
-5. An open line older than `max-age` days fails; an unlinked draft plan whose frontmatter `date` is older than `max-age` days fails.
+5. An open line older than `max-age` days, and an unlinked draft plan whose frontmatter `date` is older than `max-age` days, are stale. By default (`stale: warn`, since 2026-12-13) a stale item is a warning annotation and the run still passes, so an old line never blocks unrelated pull requests; `stale: fail` makes it fail like the other rules. A warning never hides a real failure: the run fails on rules 1 to 4 and 6 either way.
 6. A plan's `status`, when present, is one of draft, decided, in-progress, completed, archived, rejected. A missing status reads as draft; a plan with neither status nor date fails.
 
 Only checkbox lines are items; prose, headings and tables are ignored, so a roadmap in another style needs no rewrite. Plans are discovered in `docs/plans`, `plans`, `docs/superpowers`, `docs/specs`, `docs/research` and `docs/decisions`. Files whose frontmatter `type` is handover, documentation, readme, roadmap or changelog are never checked.
@@ -69,6 +69,7 @@ roadmap-check:
     - uses: marlinjai/actions-shared/roadmap-check@roadmap-check-v1
       with:
         max-age: 30              # optional, default 30; lumitra-studio uses 14
+        # stale: warn           # optional, warn (default) or fail
         # plans-dir: "plans"     # optional, space/comma separated; default is the six folders above
         # roadmap: ROADMAP.md    # optional
 ```
@@ -78,6 +79,7 @@ roadmap-check:
 | Input | Required | Default | Notes |
 |-------|----------|---------|-------|
 | `max-age` | no | 30 | Days an open line or an unlinked draft may go without being re-confirmed. |
+| `stale` | no | `warn` | What a stale item does: `warn` reports a warning annotation and passes, `fail` fails the run. |
 | `plans-dir` | no | the six default folders | Override when a repo keeps plans elsewhere (knowledge-base passes `plans`). |
 | `roadmap` | no | `ROADMAP.md` | Path relative to the repo root. |
 | `working-directory` | no | `.` | Repo root to check. |

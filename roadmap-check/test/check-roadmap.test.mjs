@@ -99,12 +99,17 @@ test("rule 4: an open line without a date fails; ticked lines need none", () => 
   assert.doesNotMatch(r.out, /ROADMAP\.md:2/);
 });
 
-test("rule 5: a stale open line fails at the default 30 days and passes with a larger --max-age or a bump", () => {
+test("rule 5: a stale open line is a warning by default, fails with --stale fail, and is gone with a larger --max-age or a bump", () => {
   const stale = repo({ "ROADMAP.md": "- [ ] stale thing (2026-07-01)\n" });
   const r = run(stale);
-  assert.equal(r.code, 1);
+  assert.equal(r.code, 0, "warn is the default: a stale line never blocks");
+  assert.match(r.out, /stale items \(a warning, not a failure/);
   assert.match(r.out, /last confirmed 68 days ago \(2026-07-01\), limit is 30/);
-  assert.equal(run(stale, ["--max-age", "90"]).code, 0);
+  const strict = run(stale, ["--stale", "fail"]);
+  assert.equal(strict.code, 1);
+  assert.match(strict.out, /last confirmed 68 days ago/);
+  assert.doesNotMatch(strict.out, /stale items/);
+  assert.doesNotMatch(run(stale, ["--max-age", "90"]).out, /stale items/);
 
   const bumped = repo({ "ROADMAP.md": "- [ ] stale thing (2026-07-01) re-confirmed (2026-09-06)\n" });
   assert.equal(run(bumped).code, 0, "the last date token wins");
@@ -125,8 +130,9 @@ test("rule 5: an unlinked draft older than --max-age fails; linked from an open 
     "docs/plans/old.md": plan("draft", "2026-06-01"),
   });
   const r = run(old);
-  assert.equal(r.code, 1);
+  assert.equal(r.code, 0, "a stale draft warns by default");
   assert.match(r.out, /unlinked draft plan is 98 days old/);
+  assert.equal(run(old, ["--stale", "fail"]).code, 1);
 
   const linked = repo({
     "ROADMAP.md": "- [ ] [old](docs/plans/old.md) (2026-09-01)\n",
@@ -204,4 +210,30 @@ test("a --root that does not exist is a usage error, never a silent 'not adopted
   const r = run(join(tmpdir(), "roadmap-check-does-not-exist-" + Date.now()));
   assert.equal(r.code, 2);
   assert.match(r.out, /does not exist/);
+});
+
+test("warn mode: a stale line does not hide a real failure, and the run still fails on it", () => {
+  const dir = repo({ "ROADMAP.md": "- [ ] stale thing (2026-07-01)\n- [ ] undated thing\n" });
+  const r = run(dir);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /stale items/);
+  assert.match(r.out, /ROADMAP\.md:2: open roadmap line has no last-confirmed date/);
+  assert.match(r.out, /1 problem\(s\)/);
+});
+
+test("warn mode: in GitHub Actions a stale line is a warning annotation, never an error", () => {
+  const dir = repo({ "ROADMAP.md": "- [ ] stale thing (2026-07-01)\n" });
+  const out = execFileSync(process.execPath, [SCRIPT, "--root", dir, "--today", TODAY], {
+    encoding: "utf8",
+    env: { ...process.env, GITHUB_ACTIONS: "true" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  assert.match(out, /::warning file=ROADMAP\.md,line=1::open roadmap line last confirmed 68 days ago/);
+  assert.doesNotMatch(out, /::error/);
+});
+
+test("--stale rejects anything but warn or fail", () => {
+  const dir = repo({ "ROADMAP.md": "- [ ] x (2026-09-01)\n" });
+  assert.equal(run(dir, ["--stale", "maybe"]).code, 2);
+  assert.equal(run(dir, ["--stale"]).code, 2);
 });

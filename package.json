@@ -1,6 +1,6 @@
 {
   "name": "@actions-shared/roadmap-check",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Shared GitHub Actions for marlinjai repositories: roadmap-check (ROADMAP.md and plan files agree) and ci-gate (skip heavy jobs that have nothing to prove). Installed from git, never published to npm.",
   "type": "module",

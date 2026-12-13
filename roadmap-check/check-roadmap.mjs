@@ -13,8 +13,11 @@
  *      open roadmap line, or referenced by a plan that is. A plan nobody
  *      indexes is a bin, not a plan.
  *   4. Every open roadmap line carries a last-confirmed date `(YYYY-MM-DD)`.
- *   5. An open line whose date is older than --max-age days fails; an unlinked
- *      draft plan whose frontmatter date is older than --max-age days fails.
+ *   5. An open line whose date is older than --max-age days, and an unlinked
+ *      draft plan whose frontmatter date is older than --max-age days, are
+ *      stale. With --stale warn (the default since 2026-12-13) a stale finding
+ *      is reported as a warning and does not fail the run, so an old line never
+ *      blocks unrelated work; with --stale fail it fails like the other rules.
  *   6. A plan's `status`, when present, is one of draft, decided, in-progress,
  *      completed, archived, rejected. A missing status is read as draft. A plan
  *      with neither status nor date fails (it cannot be aged).
@@ -29,9 +32,9 @@
  *
  * Usage:
  *   check-roadmap.mjs [--root DIR] [--roadmap ROADMAP.md] [--max-age 30]
- *                     [--plans-dir DIR ...] [--today YYYY-MM-DD]
+ *                     [--stale warn|fail] [--plans-dir DIR ...] [--today YYYY-MM-DD]
  *
- * Exit codes: 0 no drift, 1 drift, 2 usage error.
+ * Exit codes: 0 no drift (stale warnings allowed in warn mode), 1 drift, 2 usage error.
  */
 import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -54,13 +57,13 @@ const DAY_MS = 86_400_000;
 function usage(msg) {
   if (msg) console.error(`roadmap-check: ${msg}\n`);
   console.error(
-    "usage: check-roadmap.mjs [--root DIR] [--roadmap FILE] [--max-age DAYS] [--plans-dir DIR ...] [--today YYYY-MM-DD]",
+    "usage: check-roadmap.mjs [--root DIR] [--roadmap FILE] [--max-age DAYS] [--stale warn|fail] [--plans-dir DIR ...] [--today YYYY-MM-DD]",
   );
   process.exit(2);
 }
 
 function parseArgs(argv) {
-  const opts = { root: process.cwd(), roadmap: "ROADMAP.md", maxAge: 30, plansDirs: [], today: null };
+  const opts = { root: process.cwd(), roadmap: "ROADMAP.md", maxAge: 30, stale: "warn", plansDirs: [], today: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => {
@@ -69,7 +72,11 @@ function parseArgs(argv) {
     };
     if (a === "--root") opts.root = resolve(next());
     else if (a === "--roadmap") opts.roadmap = next();
-    else if (a === "--max-age") {
+    else if (a === "--stale") {
+      const v = next();
+      if (v !== "warn" && v !== "fail") usage("--stale must be warn or fail");
+      opts.stale = v;
+    } else if (a === "--max-age") {
       const n = Number(next());
       if (!Number.isInteger(n) || n < 0) usage("--max-age must be a non-negative integer");
       opts.maxAge = n;
@@ -184,6 +191,8 @@ function main() {
   const problems = [];
   const annotate = process.env.GITHUB_ACTIONS === "true";
   const fail = (file, line, msg) => problems.push({ file, line, msg });
+  const warnings = [];
+  const stale = opts.stale === "fail" ? fail : (file, line, msg) => warnings.push({ file, line, msg });
 
   const livePlans = [...plans.values()].filter((p) => p.isPlan && p.status && LIVE.has(p.status));
 
@@ -195,7 +204,7 @@ function main() {
     for (const p of livePlans) {
       fail(p.rel, 1, `plan is "${p.status}" but the repo has no ${opts.roadmap} to index it (add the roadmap and link the plan)`);
     }
-    return report(problems, annotate, { open: 0, linked: 0, plans: plans.size });
+    return report(problems, [], annotate, { open: 0, linked: 0, plans: plans.size });
   }
 
   const roadmapText = readFileSync(roadmapPath, "utf8");
@@ -241,7 +250,7 @@ function main() {
     if (Number.isNaN(age)) {
       fail(opts.roadmap, item.line, `open roadmap line has an unparseable date (${date})`);
     } else if (age > opts.maxAge) {
-      fail(opts.roadmap, item.line, `open roadmap line last confirmed ${age} days ago (${date}), limit is ${opts.maxAge}: do it, drop it, or re-confirm it with (${today})`);
+      stale(opts.roadmap, item.line, `open roadmap line last confirmed ${age} days ago (${date}), limit is ${opts.maxAge}: do it, drop it, or re-confirm it with (${today})`);
     }
   }
 
@@ -272,16 +281,24 @@ function main() {
       } else {
         const age = ageDays(p.date, today);
         if (age > opts.maxAge) {
-          fail(p.rel, 1, `unlinked draft plan is ${age} days old (${p.date}), limit is ${opts.maxAge}: link it from an open roadmap line, decide it, or archive it`);
+          stale(p.rel, 1, `unlinked draft plan is ${age} days old (${p.date}), limit is ${opts.maxAge}: link it from an open roadmap line, decide it, or archive it`);
         }
       }
     }
   }
 
-  return report(problems, annotate, { open: openCount, linked: linked.size, plans: plans.size });
+  return report(problems, warnings, annotate, { open: openCount, linked: linked.size, plans: plans.size });
 }
 
-function report(problems, annotate, counts) {
+function report(problems, warnings, annotate, counts) {
+  if (warnings.length) {
+    console.log("roadmap-check: stale items (a warning, not a failure: do it, drop it, or re-confirm it)\n");
+    for (const w of warnings) {
+      console.log(`  - ${w.file}:${w.line}: ${w.msg}`);
+      if (annotate) console.log(`::warning file=${w.file},line=${w.line}::${w.msg}`);
+    }
+    console.log(`\n${warnings.length} stale item(s)\n`);
+  }
   if (problems.length) {
     console.error("roadmap-check: the roadmap and the plans disagree\n");
     for (const p of problems) {
