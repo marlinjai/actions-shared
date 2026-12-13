@@ -3,7 +3,7 @@ description: >-
   Fails when a repo's root ROADMAP.md and its plan files disagree: dangling plan
   links, open lines pointing at finished plans, live plans indexed nowhere,
   open lines without a last-confirmed date, and plan statuses outside the six
-  lifecycle values. Open lines older than max-age days and drafts parked
+  lifecycle values, and a generated roadmap (first line the Agentic OS marker) whose content no longer matches the digest in it. Open lines older than max-age days and drafts parked
   unlinked past max-age are warnings by default (stale: fail makes them fail). The roadmap is the only index of open work; plans are the only place
   content lives.
 
