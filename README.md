@@ -153,6 +153,55 @@ A skipped job reports as skipped, which GitHub counts as passing for a required 
 
 Tests: `npm test` (node:test with a fake GitHub API, one case per rule and per way a push can fail verification).
 
+## release-gate
+
+Nothing goes live until the tests of exactly that commit passed (decided by Marlin on 2027-01-01, knowledge-base `docs/plans/2027-01-01-release-only-after-tests.md`). The job waits for the named test workflows on the pushed commit, then makes the image built from it the one the server pulls. When a test run failed, was cancelled, never started or cannot be read, the job fails and the live version stays live. It fails closed: whatever it cannot prove counts as not tested.
+
+**Caller pattern.** Build and test side by side, release after both:
+
+```yaml
+on:
+  push:
+    branches: [main]
+
+# One release at a time and in order, so an older commit never replaces a newer one.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # pushes ONLY ghcr.io/owner/app:${{ github.sha }}, never :latest
+  release-gate:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - uses: marlinjai/actions-shared/release-gate@release-gate-v1
+        with:
+          workflows: verify.yml
+          image: ghcr.io/owner/app
+  deploy-verify:
+    needs: release-gate
+    uses: marlinjai/actions-shared/.github/workflows/coolify-deploy-verify.yml@v1
+```
+
+The build must not push the tag the server pulls (`latest`): a restart would otherwise start an image nobody tested. Each named workflow must run on every push to the default branch, without a path filter that could leave a deployed commit untested.
+
+A commit marked `[skip ci]` has no test run. When it changed only Markdown, its parent's tests count; otherwise the gate stops it. A test run started by hand on the commit counts as well.
+
+| Input | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `workflows` | yes | | File names of the test workflows. |
+| `image` | no | none | Image without a tag; `<image>:<commit>` gets `promote-tag`. |
+| `promote-tag` | no | `latest` | The tag the server pulls. |
+| `timeout-minutes` | no | `30` | How long to wait for the tests. |
+| `absent-minutes` | no | `5` | How long a test run may take to appear. |
+| `token` | no | `github.token` | Needs `actions: read`, `contents: read`, and `packages: write` with `image`. |
+
 ## Versioning
 
 Callers always pin to a version tag (`@v1`, `@v2`). Never `@main`. Breaking changes ship as new tags; current callers stay on the old tag until they migrate.
@@ -166,3 +215,4 @@ Callers always pin to a version tag (`@v1`, `@v2`). Never `@main`. Breaking chan
 
 - Plan: [`marlinjai/infra/plans/2026-04-20-canonical-cicd-pattern.md`](https://github.com/marlinjai/infra)
 - Pattern doc: [`marlinjai/infra/docs/public/ci-cd-pattern.md`](https://github.com/marlinjai/infra)
+- `release-gate-v1` (the release-gate action) follows the same additive-only rule.

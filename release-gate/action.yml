@@ -1,0 +1,63 @@
+name: release-gate
+description: >-
+  Holds a release until the tests of exactly this commit passed, then (with
+  `image`) makes the image built from it the one that gets deployed. Fails, and
+  so leaves the live version alone, when a test run failed, was cancelled, never
+  started or cannot be read.
+
+inputs:
+  workflows:
+    description: >-
+      File names of the test workflows, newline- or comma-separated (for example
+      `verify.yml`). Each must run on every push to the default branch.
+    required: true
+  image:
+    description: >-
+      Image name without a tag (ghcr.io/owner/app). When set, `<image>:<commit>`
+      gets the tag in `promote-tag` after the tests passed. The build must push
+      only `<image>:<commit>`, never the promoted tag.
+    required: false
+    default: ""
+  promote-tag:
+    description: The tag the server pulls.
+    required: false
+    default: latest
+  timeout-minutes:
+    description: How long to wait for the tests.
+    required: false
+    default: "30"
+  absent-minutes:
+    description: How long a test run may take to appear.
+    required: false
+    default: "5"
+  token:
+    description: >-
+      The calling job needs `actions: read` and `contents: read`, and
+      `packages: write` with `image`.
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Wait for the tests of this commit
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        WORKFLOWS: ${{ inputs.workflows }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        ABSENT_MINUTES: ${{ inputs.absent-minutes }}
+      run: node "${{ github.action_path }}/release-gate.mjs"
+    - name: Make the tested image the one that gets deployed
+      if: inputs.image != ''
+      shell: bash
+      env:
+        TOKEN: ${{ inputs.token }}
+        ACTOR: ${{ github.actor }}
+        IMAGE: ${{ inputs.image }}
+        TAG: ${{ inputs.promote-tag }}
+      run: |
+        set -euo pipefail
+        printf '%s' "$TOKEN" | docker login "${IMAGE%%/*}" --username "$ACTOR" --password-stdin
+        docker buildx imagetools create --tag "$IMAGE:$TAG" "$IMAGE:$GITHUB_SHA"
+        echo "::notice::$IMAGE:$TAG is now the image of $GITHUB_SHA"

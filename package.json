@@ -2,7 +2,7 @@
   "name": "@actions-shared/roadmap-check",
   "version": "1.1.0",
   "private": true,
-  "description": "Shared GitHub Actions for marlinjai repositories: roadmap-check (ROADMAP.md and plan files agree) and ci-gate (skip heavy jobs that have nothing to prove). Installed from git, never published to npm.",
+  "description": "Shared GitHub Actions for marlinjai repositories: roadmap-check (ROADMAP.md and plan files agree) ci-gate (skip heavy jobs that have nothing to prove) and release-gate (no release before its tests passed). Installed from git, never published to npm.",
   "type": "module",
   "bin": {
     "roadmap-check": "./roadmap-check/check-roadmap.mjs"
@@ -12,7 +12,7 @@
     "ci-gate/ci-gate.mjs"
   ],
   "scripts": {
-    "test": "node --test roadmap-check/test/*.test.mjs ci-gate/test/*.test.mjs deploy-verify-test/*.test.mjs",
+    "test": "node --test roadmap-check/test/*.test.mjs ci-gate/test/*.test.mjs deploy-verify-test/*.test.mjs release-gate/test/*.test.mjs",
     "check": "node roadmap-check/check-roadmap.mjs"
   },
   "engines": {
