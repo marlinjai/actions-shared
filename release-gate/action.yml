@@ -13,7 +13,7 @@ inputs:
     required: true
   image:
     description: >-
-      Image name without a tag (ghcr.io/owner/app). When set, `<image>:<commit>`
+      Image name without a tag, in lower case (ghcr.io/owner/app). When set, `<image>:<commit>`
       gets the tag in `promote-tag` after the tests passed. The build must push
       only `<image>:<commit>`, never the promoted tag.
     required: false
@@ -47,7 +47,7 @@ runs:
         WORKFLOWS: ${{ inputs.workflows }}
         TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
         ABSENT_MINUTES: ${{ inputs.absent-minutes }}
-      run: node "${{ github.action_path }}/release-gate.mjs"
+      run: node "${{ github.action_path }}/run.mjs"
     - name: Make the tested image the one that gets deployed
       if: inputs.image != ''
       shell: bash

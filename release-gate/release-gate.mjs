@@ -6,48 +6,15 @@
 // failing: whatever it cannot prove counts as not tested (it fails closed).
 
 import { appendFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { GateError, stateOf, testedCommit } from "../lib/tested-commit.mjs";
 
-const SKIP_CI = /\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks:\s*true/im;
-const DOCS_ONLY = /\.(md|mdx)$/i;
-const EVENTS = new Set(["push", "workflow_dispatch", "merge_group"]);
-const MAX_SKIPPED_COMMITS = 20;
+const POLL_MS = 20_000;
 const MAX_ERRORS_IN_A_ROW = 6;
+const EVENTS_OF_A_RELEASE = new Set(["push", "workflow_dispatch", "workflow_run"]);
 
-export class GateError extends Error {}
-
-/** The state of one workflow on one commit, from the API's list of its runs. */
-export function stateOf(runs) {
-  const own = runs.filter((run) => EVENTS.has(run.event)).sort((a, b) => b.id - a.id);
-  if (own.length === 0) return "absent";
-  return own[0].status === "completed" ? own[0].conclusion : "running";
-}
-
-/**
- * The commit whose tests speak for `sha`. GitHub starts no workflow for a push
- * whose commit says [skip ci], so such a commit has no tests of its own. When
- * it changed nothing but Markdown, its parent's tests count; otherwise nothing
- * proves it and the release stops.
- */
-export async function testedCommit(api, sha) {
-  let current = sha;
-  for (let i = 0; i < MAX_SKIPPED_COMMITS; i++) {
-    const commit = await api(`/commits/${current}`);
-    if (!SKIP_CI.test(commit.commit.message)) return current;
-    const files = commit.files ?? [];
-    // The API lists at most 300 files of a commit.
-    if (files.length === 0 || files.length >= 300 || !files.every((f) => DOCS_ONLY.test(f.filename) && (!f.previous_filename || DOCS_ONLY.test(f.previous_filename)))) {
-      throw new GateError(`${current} asked to skip the tests but changes more than Markdown, so nothing tested it. Run the test workflow on it by hand, then this release again.`);
-    }
-    const parent = commit.parents[0]?.sha;
-    if (!parent) throw new GateError(`${current} skipped the tests and has no parent commit.`);
-    current = parent;
-  }
-  throw new GateError(`More than ${MAX_SKIPPED_COMMITS} commits in a row skipped the tests.`);
-}
-
-export async function gate({ api, sha, workflows, timeoutMs, absentMs, sleep, now, log }) {
+export async function gate({ api, sha, releaseWorkflow, runId, workflows, timeoutMs, absentMs, sleep, now, log }) {
   if (workflows.length === 0) throw new GateError("No test workflow was named: nothing would be proven.");
+  if (!releaseWorkflow) throw new GateError("GITHUB_WORKFLOW_REF is missing, so a newer release could not be ruled out.");
   const start = now();
   let errors = 0;
   const attempt = async (call) => {
@@ -60,10 +27,11 @@ export async function gate({ api, sha, workflows, timeoutMs, absentMs, sleep, no
         if (error instanceof GateError) throw error;
         errors += 1;
         log(`GitHub API: ${error.message} (${errors} in a row)`);
-        if (errors >= MAX_ERRORS_IN_A_ROW || now() - start >= timeoutMs) {
+        if ((errors >= MAX_ERRORS_IN_A_ROW && !error.retryMs) || now() - start >= timeoutMs) {
           throw new GateError(`The GitHub API kept failing (${error.message}), so the tests could not be confirmed.`);
         }
-        await sleep(10_000);
+        // A rate limit says how long it lasts; waiting less only prolongs it.
+        await sleep(Math.min(error.retryMs ?? 10_000, Math.max(timeoutMs - (now() - start), 0)));
       }
     }
   };
@@ -95,19 +63,44 @@ export async function gate({ api, sha, workflows, timeoutMs, absentMs, sleep, no
         throw new GateError(`${file} never started for ${sha}: not released. Does it run on every push to this branch?`);
       }
     }
-    if ([...states.values()].every((state) => state === "success")) return summary;
+    if ([...states.values()].every((state) => state === "success")) {
+      await attempt(() => refuseOlder({ api, sha, releaseWorkflow, runId }));
+      return summary;
+    }
     if (waited >= timeoutMs) throw new GateError(`The tests did not finish within ${Math.round(timeoutMs / 60_000)} minutes (${summary}): not released.`);
-    await sleep(10_000);
+    await sleep(POLL_MS);
   }
 }
 
-export function githubApi({ token, repository, base, fetch }) {
+/**
+ * Refuses to put an older commit back in place of a newer one, which a rerun of
+ * an old release would do. `releases` is the run of this same release workflow
+ * the action runs in; a newer commit counts once its release succeeded.
+ */
+export async function refuseOlder({ api, sha, releaseWorkflow, runId }) {
+  const { workflow_runs: runs } = await api(`/actions/workflows/${encodeURIComponent(releaseWorkflow)}/runs?status=success&per_page=10`);
+  const others = new Set(runs.filter((run) => EVENTS_OF_A_RELEASE.has(run.event) && String(run.id) !== String(runId) && run.head_sha !== sha).map((run) => run.head_sha));
+  for (const other of others) {
+    const { status } = await api(`/compare/${sha}...${other}`);
+    if (status === "ahead") {
+      throw new GateError(`${other} is newer than ${sha} and already released: not released. To go back, revert the change on the branch, or pick the older image on the server.`);
+    }
+  }
+}
+
+export function githubApi({ token, repository, base, fetch, now }) {
   return async (path) => {
     const response = await fetch(`${base}/repos/${repository}${path}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
       signal: AbortSignal.timeout(15_000),
     });
-    if (response.status === 404 || response.status === 401) {
+    const header = (name) => response.headers?.get(name);
+    const limited = response.status === 429 || (response.status === 403 && (header("retry-after") || header("x-ratelimit-remaining") === "0"));
+    if (limited) {
+      const seconds = Number(header("retry-after")) || Number(header("x-ratelimit-reset")) - now() / 1000 || 60;
+      throw Object.assign(new Error(`rate limited (HTTP ${response.status})`), { retryMs: Math.max(seconds, 1) * 1000 + 1000 });
+    }
+    if ([401, 403, 404].includes(response.status)) {
       throw new GateError(`GitHub answered ${response.status} for ${path}: the workflow file name is wrong, or the job lacks \`actions: read\` and \`contents: read\`.`);
     }
     if (!response.ok) throw new Error(`HTTP ${response.status} for ${path}`);
@@ -125,8 +118,11 @@ export async function main(env, overrides = {}) {
   const log = overrides.log ?? console.log;
   try {
     const summary = await gate({
-      api: githubApi({ token: env.GITHUB_TOKEN, repository: env.GITHUB_REPOSITORY, base: env.GITHUB_API_URL ?? "https://api.github.com", fetch: overrides.fetch ?? fetch }),
-      sha: env.COMMIT || env.GITHUB_SHA,
+      api: githubApi({ token: env.GITHUB_TOKEN, repository: env.GITHUB_REPOSITORY, base: env.GITHUB_API_URL ?? "https://api.github.com", fetch: overrides.fetch ?? fetch, now: overrides.now ?? Date.now }),
+      sha: env.GITHUB_SHA,
+      // owner/repo/.github/workflows/deploy.yml@refs/heads/main
+      releaseWorkflow: (env.GITHUB_WORKFLOW_REF ?? "").split("@")[0].split("/").pop(),
+      runId: env.GITHUB_RUN_ID,
       workflows: (env.WORKFLOWS ?? "").split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
       timeoutMs: minutes(env.TIMEOUT_MINUTES, "timeout-minutes"),
       absentMs: minutes(env.ABSENT_MINUTES, "absent-minutes"),
@@ -143,5 +139,3 @@ export async function main(env, overrides = {}) {
     return 1;
   }
 }
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main(process.env);

@@ -1,19 +1,27 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { main, stateOf } from "../release-gate.mjs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { stateOf } from "../../lib/tested-commit.mjs";
+import { main } from "../release-gate.mjs";
 
 const run = (id, conclusion, event = "push") => ({ id, event, status: conclusion ? "completed" : "in_progress", conclusion: conclusion ?? null });
 const commit = (message, files = ["src/a.ts"], parent = "P") => ({ commit: { message }, files: files.map((filename) => ({ filename })), parents: [{ sha: parent }] });
 
 /** `runs[sha][file]` is a list of answers, one per poll; the last one repeats. */
-async function gate({ runs = {}, commits = {}, env = {}, fail } = {}) {
+async function gate({ runs = {}, commits = {}, env = {}, fail, released = [], compare = {} } = {}) {
   let clock = 0;
   const polls = {};
   const lines = [];
   const fetch = async (url) => {
     const path = new URL(url).pathname + new URL(url).search;
     const bad = fail?.(path, clock);
-    if (bad) return { ok: false, status: bad };
+    if (bad) return { ok: false, status: bad.status ?? bad, headers: new Headers(bad.headers ?? {}) };
+    if (path.includes("workflows/deploy.yml/runs?status=success")) return { ok: true, status: 200, json: async () => ({ workflow_runs: released }) };
+    const cmp = path.match(/compare\/(\w+\.\.\.\w+)/);
+    if (cmp) return { ok: true, status: 200, json: async () => ({ status: compare[cmp[1]] }) };
     const r = path.match(/workflows\/([^/]+)\/runs\?head_sha=(\w+)/);
     if (r) {
       const key = `${r[2]}/${r[1]}`;
@@ -25,7 +33,7 @@ async function gate({ runs = {}, commits = {}, env = {}, fail } = {}) {
     return { ok: true, status: 200, json: async () => commits[c] ?? commit("feat: x") };
   };
   const code = await main(
-    { GITHUB_TOKEN: "t", GITHUB_REPOSITORY: "o/r", GITHUB_SHA: "A", WORKFLOWS: "verify.yml", TIMEOUT_MINUTES: "30", ABSENT_MINUTES: "5", ...env },
+    { GITHUB_TOKEN: "t", GITHUB_REPOSITORY: "o/r", GITHUB_SHA: "A", GITHUB_RUN_ID: "50", GITHUB_WORKFLOW_REF: "o/r/.github/workflows/deploy.yml@refs/heads/main", WORKFLOWS: "verify.yml", TIMEOUT_MINUTES: "30", ABSENT_MINUTES: "5", ...env },
     { fetch, now: () => clock, sleep: async (ms) => { clock += ms; }, log: (line) => lines.push(line) },
   );
   return { code, text: lines.join("\n"), clock };
@@ -34,7 +42,7 @@ async function gate({ runs = {}, commits = {}, env = {}, fail } = {}) {
 test("waits for the run and passes when it succeeds", async () => {
   const r = await gate({ runs: { A: { "verify.yml": [[], [run(1)], [run(1)], [run(1, "success")]] } } });
   assert.equal(r.code, 0);
-  assert.equal(r.clock, 30_000);
+  assert.equal(r.clock, 60_000);
 });
 
 for (const conclusion of ["failure", "cancelled", "timed_out", "skipped", "neutral", "action_required", "startup_failure"]) {
@@ -112,4 +120,37 @@ test("a wrong workflow name or a missing permission stops at once", async () => 
 test("no workflow named, or a limit that is no number, stops the release", async () => {
   assert.equal((await gate({ env: { WORKFLOWS: " \n" } })).code, 1);
   assert.equal((await gate({ env: { TIMEOUT_MINUTES: "soon" } })).code, 1);
+});
+
+test("a missing permission is named, a rate limit is waited out as long as it says", async () => {
+  const runs = { A: { "verify.yml": [[run(1, "success")]] } };
+  const denied = await gate({ runs, fail: () => 403 });
+  assert.equal(denied.code, 1);
+  assert.match(denied.text, /actions: read/);
+  const limited = await gate({ runs, fail: (_, clock) => clock < 400_000 && { status: 403, headers: { "retry-after": "90" } } });
+  assert.equal(limited.code, 0);
+  assert.equal((await gate({ runs, fail: () => ({ status: 429, headers: { "retry-after": "90" } }) })).code, 1);
+});
+
+test("an older commit never replaces a newer one that is released", async () => {
+  const runs = { A: { "verify.yml": [[run(1, "success")]] } };
+  const rel = (id, head_sha) => ({ id, event: "push", head_sha });
+  const newer = await gate({ runs, released: [rel(60, "B")], compare: { "A...B": "ahead" } });
+  assert.equal(newer.code, 1);
+  assert.match(newer.text, /B is newer than A/);
+  assert.equal((await gate({ runs, released: [rel(40, "Z"), rel(50, "A"), rel(41, "A")], compare: { "A...Z": "behind" } })).code, 0);
+  assert.equal((await gate({ runs, env: { GITHUB_WORKFLOW_REF: "" } })).code, 1);
+});
+
+test("a COMMIT variable of the caller changes nothing", async () => {
+  const r = await gate({ runs: { A: { "verify.yml": [[run(1, "failure")]] }, B: { "verify.yml": [[run(2, "success")]] } }, env: { COMMIT: "B" } });
+  assert.equal(r.code, 1);
+});
+
+test("the entry point checks also through a symlinked folder", () => {
+  const link = join(mkdtempSync(join(tmpdir(), "gate-")), "link");
+  symlinkSync(join(import.meta.dirname, ".."), link);
+  const r = spawnSync(process.execPath, [join(link, "run.mjs")], { env: { PATH: process.env.PATH, WORKFLOWS: "" }, encoding: "utf8" });
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /::error::/);
 });

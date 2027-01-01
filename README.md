@@ -101,7 +101,7 @@ Decides whether a workflow's heavy jobs (test suites, builds, browsers) have any
 
 **Rules**, in order:
 
-1. **Path filter.** On a pull request the changed files are the pull request's; on a push they are the pushed range. With `only-paths`, heavy is false unless a changed file matches. With `ignore-paths`, heavy is false when every changed file matches (a docs-only change). Given together, a change must hit `only-paths` and must not consist entirely of `ignore-paths` files. An empty or unreadable change list is heavy.
+1. **Path filter.** On a pull request the changed files are the pull request's; on a push they are the pushed range. With `only-paths`, heavy is false unless a changed file matches. With `ignore-paths`, heavy is false when every changed file matches (a docs-only change). Given together, a change must hit `only-paths` and must not consist entirely of `ignore-paths` files. An empty or unreadable change list is heavy. On a push to the default branch a skip also needs a passed run of this workflow on the commit before the push: docs on top of a failed or still running commit prove nothing, and releases wait for this run.
 2. **Verified push** (`skip-verified-push: true`, pushes to the default branch only). Heavy is false when the pushed commit came from a merged pull request whose head has the same tree, main before the merge is an ancestor of that head (main did not move underneath the pull request run), and a run of this same workflow for that head on the `pull_request` event succeeded. That run already tested exactly this code against exactly this main. Otherwise the push runs in full, and the reason says why.
 3. Anything else is heavy: `workflow_dispatch`, schedules, other branches.
 
@@ -191,12 +191,14 @@ jobs:
 
 The build must not push the tag the server pulls (`latest`): a restart would otherwise start an image nobody tested. Each named workflow must run on every push to the default branch, without a path filter that could leave a deployed commit untested.
 
-A commit marked `[skip ci]` has no test run. When it changed only Markdown, its parent's tests count; otherwise the gate stops it. A test run started by hand on the commit counts as well.
+An older commit is refused once a newer one was released, so rerunning an old release cannot bring it back. To go back, revert on the branch or pick the older image on the server.
+
+A commit marked `[skip ci]` starts neither tests nor a release; a release started by hand on it needs an answer all the same. When it changed only Markdown, its parent's tests count; otherwise the gate stops it. A test run started by hand on the commit counts as well.
 
 | Input | Required | Default | Meaning |
 | --- | --- | --- | --- |
-| `workflows` | yes | | File names of the test workflows. |
-| `image` | no | none | Image without a tag; `<image>:<commit>` gets `promote-tag`. |
+| `workflows` | yes | | File names of the test workflows, newline- or comma-separated. |
+| `image` | no | none | Image without a tag, in lower case; `<image>:<commit>` gets `promote-tag`. |
 | `promote-tag` | no | `latest` | The tag the server pulls. |
 | `timeout-minutes` | no | `30` | How long to wait for the tests. |
 | `absent-minutes` | no | `5` | How long a test run may take to appear. |
