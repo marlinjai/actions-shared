@@ -11,8 +11,10 @@ import { GateError, stateOf, testedCommit } from "../lib/tested-commit.mjs";
 const POLL_MS = 20_000;
 const MAX_ERRORS_IN_A_ROW = 6;
 const EVENTS_OF_A_RELEASE = new Set(["push", "workflow_dispatch", "workflow_run"]);
+// How GitHub names the step of a caller that gives it no name of its own.
+const GATE_STEP = "actions-shared/release-gate@";
 
-export async function gate({ api, sha, releaseWorkflow, runId, workflows, timeoutMs, absentMs, sleep, now, log }) {
+export async function gate({ api, sha, releaseWorkflow, runId, branch, workflows, timeoutMs, absentMs, sleep, now, log }) {
   if (workflows.length === 0) throw new GateError("No test workflow was named: nothing would be proven.");
   if (!releaseWorkflow) throw new GateError("GITHUB_WORKFLOW_REF is missing, so a newer release could not be ruled out.");
   const start = now();
@@ -64,7 +66,7 @@ export async function gate({ api, sha, releaseWorkflow, runId, workflows, timeou
       }
     }
     if ([...states.values()].every((state) => state === "success")) {
-      await attempt(() => refuseOlder({ api, sha, releaseWorkflow, runId }));
+      await attempt(() => refuseOlder({ api, sha, releaseWorkflow, runId, branch }));
       return summary;
     }
     if (waited >= timeoutMs) throw new GateError(`The tests did not finish within ${Math.round(timeoutMs / 60_000)} minutes (${summary}): not released.`);
@@ -74,16 +76,20 @@ export async function gate({ api, sha, releaseWorkflow, runId, workflows, timeou
 
 /**
  * Refuses to put an older commit back in place of a newer one, which a rerun of
- * an old release would do. `releases` is the run of this same release workflow
- * the action runs in; a newer commit counts once its release succeeded.
+ * an old release would do. Every newer commit has a run with a higher id. It was
+ * released once its gate step succeeded, whatever became of the jobs after it; a
+ * green run whose release was skipped released nothing.
  */
-export async function refuseOlder({ api, sha, releaseWorkflow, runId }) {
-  const { workflow_runs: runs } = await api(`/actions/workflows/${encodeURIComponent(releaseWorkflow)}/runs?status=success&per_page=10`);
-  const others = new Set(runs.filter((run) => EVENTS_OF_A_RELEASE.has(run.event) && String(run.id) !== String(runId) && run.head_sha !== sha).map((run) => run.head_sha));
-  for (const other of others) {
-    const { status } = await api(`/compare/${sha}...${other}`);
+export async function refuseOlder({ api, sha, releaseWorkflow, runId, branch }) {
+  const { workflow_runs: runs } = await api(`/actions/workflows/${encodeURIComponent(releaseWorkflow)}/runs?branch=${encodeURIComponent(branch)}&per_page=50`);
+  for (const run of runs) {
+    if (!(run.id > Number(runId)) || run.head_sha === sha || !EVENTS_OF_A_RELEASE.has(run.event)) continue;
+    const { jobs } = await api(`/actions/runs/${run.id}/jobs?per_page=100`);
+    const released = jobs.some((job) => (job.steps ?? []).some((step) => step.name.includes(GATE_STEP) && step.conclusion === "success"));
+    if (!released) continue;
+    const { status } = await api(`/compare/${sha}...${run.head_sha}`);
     if (status === "ahead") {
-      throw new GateError(`${other} is newer than ${sha} and already released: not released. To go back, revert the change on the branch, or pick the older image on the server.`);
+      throw new GateError(`${run.head_sha} is newer than ${sha} and already released: not released. To go back, revert the change on the branch, or pick the older image on the server.`);
     }
   }
 }
@@ -95,7 +101,8 @@ export function githubApi({ token, repository, base, fetch, now }) {
       signal: AbortSignal.timeout(15_000),
     });
     const header = (name) => response.headers?.get(name);
-    const limited = response.status === 429 || (response.status === 403 && (header("retry-after") || header("x-ratelimit-remaining") === "0"));
+    const body = response.status === 403 ? await response.text().catch(() => "") : "";
+    const limited = response.status === 429 || (response.status === 403 && (header("retry-after") || header("x-ratelimit-remaining") === "0" || /rate limit/i.test(body)));
     if (limited) {
       const seconds = Number(header("retry-after")) || Number(header("x-ratelimit-reset")) - now() / 1000 || 60;
       throw Object.assign(new Error(`rate limited (HTTP ${response.status})`), { retryMs: Math.max(seconds, 1) * 1000 + 1000 });
@@ -123,6 +130,7 @@ export async function main(env, overrides = {}) {
       // owner/repo/.github/workflows/deploy.yml@refs/heads/main
       releaseWorkflow: (env.GITHUB_WORKFLOW_REF ?? "").split("@")[0].split("/").pop(),
       runId: env.GITHUB_RUN_ID,
+      branch: env.GITHUB_REF_NAME ?? "",
       workflows: (env.WORKFLOWS ?? "").split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
       timeoutMs: minutes(env.TIMEOUT_MINUTES, "timeout-minutes"),
       absentMs: minutes(env.ABSENT_MINUTES, "absent-minutes"),

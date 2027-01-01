@@ -18,8 +18,10 @@ async function gate({ runs = {}, commits = {}, env = {}, fail, released = [], co
   const fetch = async (url) => {
     const path = new URL(url).pathname + new URL(url).search;
     const bad = fail?.(path, clock);
-    if (bad) return { ok: false, status: bad.status ?? bad, headers: new Headers(bad.headers ?? {}) };
-    if (path.includes("workflows/deploy.yml/runs?status=success")) return { ok: true, status: 200, json: async () => ({ workflow_runs: released }) };
+    if (bad) return { ok: false, status: bad.status ?? bad, headers: new Headers(bad.headers ?? {}), text: async () => bad.body ?? "" };
+    if (path.includes("workflows/deploy.yml/runs?branch=main")) return { ok: true, status: 200, json: async () => ({ workflow_runs: released }) };
+    const jobsOf = path.match(/actions\/runs\/(\d+)\/jobs/);
+    if (jobsOf) return { ok: true, status: 200, json: async () => ({ jobs: released.find((one) => one.id === Number(jobsOf[1])).jobs }) };
     const cmp = path.match(/compare\/(\w+\.\.\.\w+)/);
     if (cmp) return { ok: true, status: 200, json: async () => ({ status: compare[cmp[1]] }) };
     const r = path.match(/workflows\/([^/]+)\/runs\?head_sha=(\w+)/);
@@ -33,7 +35,7 @@ async function gate({ runs = {}, commits = {}, env = {}, fail, released = [], co
     return { ok: true, status: 200, json: async () => commits[c] ?? commit("feat: x") };
   };
   const code = await main(
-    { GITHUB_TOKEN: "t", GITHUB_REPOSITORY: "o/r", GITHUB_SHA: "A", GITHUB_RUN_ID: "50", GITHUB_WORKFLOW_REF: "o/r/.github/workflows/deploy.yml@refs/heads/main", WORKFLOWS: "verify.yml", TIMEOUT_MINUTES: "30", ABSENT_MINUTES: "5", ...env },
+    { GITHUB_TOKEN: "t", GITHUB_REPOSITORY: "o/r", GITHUB_SHA: "A", GITHUB_RUN_ID: "50", GITHUB_REF_NAME: "main", GITHUB_WORKFLOW_REF: "o/r/.github/workflows/deploy.yml@refs/heads/main", WORKFLOWS: "verify.yml", TIMEOUT_MINUTES: "30", ABSENT_MINUTES: "5", ...env },
     { fetch, now: () => clock, sleep: async (ms) => { clock += ms; }, log: (line) => lines.push(line) },
   );
   return { code, text: lines.join("\n"), clock };
@@ -134,12 +136,27 @@ test("a missing permission is named, a rate limit is waited out as long as it sa
 
 test("an older commit never replaces a newer one that is released", async () => {
   const runs = { A: { "verify.yml": [[run(1, "success")]] } };
-  const rel = (id, head_sha) => ({ id, event: "push", head_sha });
-  const newer = await gate({ runs, released: [rel(60, "B")], compare: { "A...B": "ahead" } });
+  const step = "Run marlinjai/actions-shared/release-gate@release-gate-v1";
+  const rel = (id, head_sha, gateStep, conclusion = "success", event = "push") => ({ id, event, head_sha, conclusion, jobs: [{ steps: null }, { steps: [{ name: step, conclusion: gateStep }] }] });
+  const compare = { "A...B": "ahead", "A...Z": "behind" };
+  const attempt = (...released) => gate({ runs, released, compare });
+  const newer = await attempt(rel(60, "B", "success"));
   assert.equal(newer.code, 1);
   assert.match(newer.text, /B is newer than A/);
-  assert.equal((await gate({ runs, released: [rel(40, "Z"), rel(50, "A"), rel(41, "A")], compare: { "A...Z": "behind" } })).code, 0);
+  // Released, then a later job failed: it still is what the server pulls.
+  assert.equal((await attempt(rel(60, "B", "success", "failure"))).code, 1);
+  // Green, but its release was skipped or stopped: nothing was released.
+  assert.equal((await attempt(rel(60, "B", "skipped"))).code, 0);
+  assert.equal((await attempt(rel(60, "B", "failure", "failure"))).code, 0);
+  // Older runs, this commit itself, and pull request runs do not count.
+  assert.equal((await attempt(rel(40, "Z", "success"), rel(61, "A", "success"), rel(62, "B", "success", "success", "pull_request"))).code, 0);
   assert.equal((await gate({ runs, env: { GITHUB_WORKFLOW_REF: "" } })).code, 1);
+});
+
+test("a rate limit named only in the answer's text is a rate limit", async () => {
+  const runs = { A: { "verify.yml": [[run(1, "success")]] } };
+  const r = await gate({ runs, fail: (_, clock) => clock < 100_000 && { status: 403, body: "You have exceeded a secondary rate limit" } });
+  assert.equal(r.code, 0);
 });
 
 test("a COMMIT variable of the caller changes nothing", async () => {

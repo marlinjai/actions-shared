@@ -191,7 +191,7 @@ jobs:
 
 The build must not push the tag the server pulls (`latest`): a restart would otherwise start an image nobody tested. Each named workflow must run on every push to the default branch, without a path filter that could leave a deployed commit untested.
 
-An older commit is refused once a newer one was released, so rerunning an old release cannot bring it back. To go back, revert on the branch or pick the older image on the server.
+Leave the step without a `name`: the action finds earlier releases by the name GitHub gives it. An older commit is refused once a newer one was released, so rerunning an old release cannot bring it back. To go back, revert on the branch or pick the older image on the server.
 
 A commit marked `[skip ci]` starts neither tests nor a release; a release started by hand on it needs an answer all the same. When it changed only Markdown, its parent's tests count; otherwise the gate stops it. A test run started by hand on the commit counts as well.
 
