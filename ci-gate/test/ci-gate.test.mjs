@@ -170,12 +170,52 @@ test("push to another branch never uses the verified-push shortcut", async () =>
   assert.ok(!seen.some((p) => p.includes("/pulls")));
 });
 
-test("docs-only push to main skips before any verification call", async () => {
+// A docs-only push onto P, whose own run of this workflow (id W) is `before`.
+function docsPush(before, extra = {}) {
   const routes = pushRoutes();
   routes[`/repos/${REPO}/compare/P...S`] = { files: [{ filename: "docs/a.md" }] };
-  const { api, seen } = fakeApi(routes);
-  assert.equal((await decide(pushArgs(api))).heavy, false);
-  assert.ok(!seen.some((p) => p.includes("/actions/")));
+  routes[`/repos/${REPO}/actions/runs/99`] = { workflow_id: "W" };
+  routes[`/repos/${REPO}/actions/workflows/W/runs?head_sha=P&per_page=100`] = { workflow_runs: before };
+  return fakeApi({ ...routes, ...extra });
+}
+const pushRun = (status, conclusion) => [{ id: 5, event: "push", status, conclusion }];
+
+test("docs-only push to main skips when the commit before it passed", async () => {
+  const r = await decide(pushArgs(docsPush(pushRun("completed", "success")).api));
+  assert.equal(r.heavy, false);
+  assert.match(r.reason, /ignore-paths/);
+});
+
+test("docs-only push onto a failed, unfinished or untested commit runs in full", async () => {
+  // Also not through the pull request's run: it skipped the same jobs for the same reason.
+  for (const before of [pushRun("completed", "failure"), pushRun("completed", "cancelled"), pushRun("in_progress", null)]) {
+    const r = await decide(pushArgs(docsPush(before).api));
+    assert.equal(r.heavy, true);
+    assert.match(r.reason, /before this push is not proven/);
+  }
+  const untested = docsPush([], { [`/repos/${REPO}/commits/P`]: { commit: { message: "feat: x" }, files: [], parents: [{ sha: "O" }] } });
+  assert.equal((await decide(pushArgs(untested.api))).heavy, true);
+});
+
+test("only-paths on main needs the same proof", async () => {
+  const args = (before) => ({ ...pushArgs(docsPush(before).api), ignore: "", only: "apps/**" });
+  assert.equal((await decide(args(pushRun("completed", "failure")))).heavy, true);
+  assert.equal((await decide(args(pushRun("completed", "success")))).heavy, false);
+});
+
+test("a roadmap export that skipped the tests is judged by the commit under it", async () => {
+  const over = (conclusion) => docsPush([], {
+    [`/repos/${REPO}/commits/P`]: { commit: { message: "chore(roadmap): export [skip ci]" }, files: [{ filename: "ROADMAP.md" }], parents: [{ sha: "O" }] },
+    [`/repos/${REPO}/commits/O`]: { commit: { message: "feat: x" }, files: [], parents: [] },
+    [`/repos/${REPO}/actions/workflows/W/runs?head_sha=O&per_page=100`]: { workflow_runs: pushRun("completed", conclusion) },
+  });
+  assert.equal((await decide(pushArgs(over("success").api))).heavy, false);
+  assert.equal((await decide(pushArgs(over("failure").api))).heavy, true);
+});
+
+test("a docs-only push to another branch skips as before", async () => {
+  const r = await decide({ ...pushArgs(docsPush([]).api), event: { ...pushEvent, ref: "refs/heads/feature" } });
+  assert.equal(r.heavy, false);
 });
 
 test("an API error surfaces as an exception, which the entry point turns into a full run", async () => {

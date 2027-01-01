@@ -12,7 +12,10 @@
  *      its globs. With `ignore`, heavy is false when every changed file matches
  *      one of its globs (a docs-only change). Both may be given: then a change
  *      must hit `only` and must not be all `ignore`. An empty change list is
- *      heavy.
+ *      heavy. On a push to the default branch such a skip also needs a passed
+ *      run of this workflow on the commit before the push: "only docs changed"
+ *      proves nothing when the code underneath failed or is still being tested,
+ *      and a release waits for this very run.
  *   2. Verified push (push to the default branch, `skip-verified-push`): heavy
  *      is false when the pushed commit came from a merged pull request whose
  *      head has the same tree, the pre-merge main is an ancestor of that head
@@ -30,8 +33,9 @@
  * segments, and `?` is one character. `docs/**` is everything under docs, and
  * `**` then a slash then `*.md` is markdown at any depth.
  */
-import { appendFileSync, readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { appendFileSync, readFileSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { GateError, stateOf, testedCommit } from "../lib/tested-commit.mjs";
 
 // ---------------------------------------------------------------- globs
 export function globToRegExp(glob) {
@@ -170,18 +174,43 @@ async function verifiedPush({ api, repo, sha, runId }) {
   return { ok: true, why: `pull request #${pr.number} already passed on the same tree (run ${passed.id})` };
 }
 
+/** Did this workflow pass on the commit the push was made onto? */
+async function provenBefore({ api, repo, before, runId }) {
+  const inRepo = (path) => api.call(`/repos/${repo}${path}`);
+  const { workflow_id: workflow } = await inRepo(`/actions/runs/${runId}`);
+  const state = async (sha) => stateOf((await inRepo(`/actions/workflows/${workflow}/runs?head_sha=${sha}&per_page=100`)).workflow_runs);
+  let result = await state(before);
+  if (result === "absent") {
+    try {
+      const tested = await testedCommit(inRepo, before);
+      if (tested !== before) result = await state(tested);
+    } catch (e) {
+      if (!(e instanceof GateError)) throw e;
+    }
+  }
+  return result === "success" ? null : `the commit before this push is not proven (its run: ${result})`;
+}
+
 export async function decide({ api, repo, eventName, event, runId, defaultBranch, ignore, only, skipVerifiedPush }) {
   const onlyRe = parseGlobs(only).map(globToRegExp);
   const ignoreRe = parseGlobs(ignore).map(globToRegExp);
 
   if (onlyRe.length || ignoreRe.length) {
     const files = await changedFiles({ api, repo, event, eventName });
+    const skip = async (reason) => {
+      if (eventName === "push" && event.ref === `refs/heads/${defaultBranch}`) {
+        const unproven = await provenBefore({ api, repo, before: event.before, runId });
+        // Never on to rule 2: the pull request run skipped these jobs for the same reason.
+        if (unproven) return { heavy: true, reason: `full run: ${reason}, but ${unproven}` };
+      }
+      return { heavy: false, reason };
+    };
     if (files && files.length) {
       if (onlyRe.length && !files.some((f) => matchesAny(f, onlyRe))) {
-        return { heavy: false, reason: `none of ${files.length} changed files match the only-paths filter` };
+        return skip(`none of ${files.length} changed files match the only-paths filter`);
       }
       if (ignoreRe.length && files.every((f) => matchesAny(f, ignoreRe))) {
-        return { heavy: false, reason: `all ${files.length} changed files match the ignore-paths filter` };
+        return skip(`all ${files.length} changed files match the ignore-paths filter`);
       }
     }
   }
@@ -224,4 +253,6 @@ async function main() {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) main();
+// Real paths on both sides: through a symlinked folder a plain comparison is false,
+// and the gate would end green without an output.
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) main();
